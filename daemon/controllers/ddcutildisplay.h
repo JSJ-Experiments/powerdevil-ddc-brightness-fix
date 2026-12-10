@@ -41,6 +41,7 @@ public:
     ~DDCutilDisplay();
 
     void scheduleRetryInit();
+    void retryDeferredWrite();
 
     QString id() const override;
     QString label() const override;
@@ -59,7 +60,7 @@ Q_SIGNALS:
 
 private Q_SLOTS:
     void onSetBrightnessTimeout();
-    void ddcBrightnessChangeFinished(bool success);
+    void ddcBrightnessChangeFinished(bool success, bool isAsleep);
 
 private:
 #ifdef WITH_DDCUTIL
@@ -76,6 +77,7 @@ private:
     int m_brightness;
     int m_maxBrightness;
     bool m_supportsBrightness;
+    bool m_deferredWhileAsleep;
     std::optional<int> m_pendingBrightness;
     QByteArray m_edidData;
 };
@@ -88,5 +90,5 @@ class BrightnessWorker : public QObject
 private Q_SLOTS:
     void ddcSetBrightness(int value, DDCutilDisplay *display);
 Q_SIGNALS:
-    void ddcBrightnessChangeApplied(bool isSuccessful);
+    void ddcBrightnessChangeApplied(bool isSuccessful, bool isAsleep);
 };

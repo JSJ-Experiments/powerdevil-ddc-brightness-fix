@@ -122,9 +122,9 @@ printf '%s\n' 'Warning: some values can cause abrupt brightness changes; q resto
 
 overflow_value=$START
 set_raw_vcp "$overflow_value" || true
-stty -echo -icanon time 0 min 0
+stty -echo -icanon time 0 min 1
 while :; do
-    IFS= read -rsn1 key
+    IFS= read -rsn1 key || break
     case $key in
     '=')
         if ((overflow_value < 255)); then

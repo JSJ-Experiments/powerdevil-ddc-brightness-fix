@@ -10,10 +10,14 @@
 
 #include <powerdevil_debug.h>
 
+#include <KIdleTime>
+#include <KScreen/ConfigMonitor>
 #include <QMutex>
+#include <QScopeGuard>
 #include <QTimer>
 
 #include <chrono>
+#include <cstdlib>
 #include <map>
 #include <memory> // std::unique_ptr
 #include <span>
@@ -22,6 +26,7 @@ using namespace std::chrono_literals;
 
 constexpr std::chrono::milliseconds s_initialFallbackRedetectDelay = 2s;
 constexpr std::chrono::milliseconds s_maxFallbackRedetectDelay = 30s;
+constexpr std::chrono::milliseconds s_wakeRedetectDelay = 1s;
 
 #ifdef WITH_DDCUTIL
 #include <ddcutil_c_api.h>
@@ -61,10 +66,12 @@ Q_SIGNALS:
     // emitted from the ddcutil callback from potentially outside the object's thread
     void displayAdded();
     void displayRemoved(const QString &id);
+    void displaySlept(const QString &id);
 
 private Q_SLOTS:
     void redetect();
-    void removeDisplay(const QString &id);
+    void removeDisplay(const QString &id, bool scheduleRecovery = false);
+    void onWakeupOrConfigChanged();
 
 private:
     void scheduleFallbackRedetect();
@@ -79,6 +86,8 @@ private:
     bool m_noDdcutil = false;
     bool m_callbackRegistered = false;
     bool m_displayWatchActive = false;
+    bool m_sawUnreadyDisplay = false;
+    bool m_needsFallbackRedetect = false;
 };
 
 #if DDCUTIL_VERSION >= QT_VERSION_CHECK(2, 1, 0)
@@ -103,6 +112,10 @@ DDCutilPrivateSingleton::DDCutilPrivateSingleton()
     if (m_noDdcutil) {
         return;
     }
+
+    connect(KIdleTime::instance(), &KIdleTime::resumingFromIdle, this, &DDCutilPrivateSingleton::onWakeupOrConfigChanged);
+    connect(KScreen::ConfigMonitor::instance(), &KScreen::ConfigMonitor::configurationChanged, this, &DDCutilPrivateSingleton::onWakeupOrConfigChanged);
+
 #if DDCUTIL_VERSION >= QT_VERSION_CHECK(2, 0, 0)
     qCDebug(POWERDEVIL) << "[DDCutilDetector]: Initializing ddcutil API (create ddcutil configuration file for tracing & more)...";
 #if DDCUTIL_VERSION >= QT_VERSION_CHECK(2, 1, 0)
@@ -127,7 +140,12 @@ DDCutilPrivateSingleton::DDCutilPrivateSingleton()
     m_callbackRegistered = true;
 
     connect(this, &DDCutilPrivateSingleton::displayAdded, this, &DDCutilPrivateSingleton::redetect);
-    connect(this, &DDCutilPrivateSingleton::displayRemoved, this, &DDCutilPrivateSingleton::removeDisplay);
+    connect(this, &DDCutilPrivateSingleton::displayRemoved, this, [this](const QString &id) {
+        removeDisplay(id, false);
+    });
+    connect(this, &DDCutilPrivateSingleton::displaySlept, this, [this](const QString &id) {
+        removeDisplay(id, true);
+    });
 
     const DDCA_Status watchStatus = ddca_start_watch_displays(DDCA_Display_Event_Class(DDCA_EVENT_CLASS_ALL));
     if (watchStatus != DDCRC_OK) {
@@ -152,7 +170,8 @@ DDCutilPrivateSingleton::~DDCutilPrivateSingleton()
         ddca_unregister_display_status_callback(ddcaCallback);
     }
     disconnect(this, &DDCutilPrivateSingleton::displayAdded, this, &DDCutilPrivateSingleton::redetect);
-    disconnect(this, &DDCutilPrivateSingleton::displayRemoved, this, &DDCutilPrivateSingleton::removeDisplay);
+    disconnect(this, &DDCutilPrivateSingleton::displayRemoved, this, nullptr);
+    disconnect(this, &DDCutilPrivateSingleton::displaySlept, this, nullptr);
 #endif
 }
 
@@ -162,11 +181,21 @@ void DDCutilPrivateSingleton::detect()
         return;
     }
     m_performedDetection = true;
+    m_sawUnreadyDisplay = false;
 
     qCDebug(POWERDEVIL) << "[DDCutilDetector]: Check for monitors using ddca_get_display_refs()...";
     // Inquire about detected monitors.
     DDCA_Display_Ref *displayRefs = nullptr;
-    ddca_get_display_refs(false, &displayRefs);
+    const DDCA_Status refsStatus = ddca_get_display_refs(false, &displayRefs);
+    const auto freeDisplayRefs = qScopeGuard([displayRefs]() {
+        std::free(displayRefs);
+    });
+    if (refsStatus != DDCRC_OK || displayRefs == nullptr) {
+        qCWarning(POWERDEVIL) << "[DDCutilDetector]: ddca_get_display_refs failed:" << refsStatus;
+        m_needsFallbackRedetect = true;
+        scheduleFallbackRedetect();
+        return;
+    }
 
     int displayCount = 0;
     while (displayRefs[displayCount] != nullptr) {
@@ -176,7 +205,9 @@ void DDCutilPrivateSingleton::detect()
 
     for (int i = 0; i < displayCount; ++i) {
 #if DDCUTIL_VERSION >= QT_VERSION_CHECK(2, 1, 0)
-        if (ddca_validate_display_ref(displayRefs[i], true /*require_not_asleep*/) != DDCRC_OK) {
+        if (const DDCA_Status validateStatus = ddca_validate_display_ref(displayRefs[i], true /*require_not_asleep*/); validateStatus != DDCRC_OK) {
+            qCDebug(POWERDEVIL) << "[DDCutilDetector]: Display ref" << i << "not ready:" << validateStatus << ddca_rc_desc(validateStatus);
+            m_sawUnreadyDisplay = true;
             continue;
         }
 #endif
@@ -192,7 +223,7 @@ void DDCutilPrivateSingleton::detect()
         // Now we'll keep it one way or another, make sure it disappears again if anything goes wrong.
         connect(display.get(), &DDCutilDisplay::supportsBrightnessChanged, this, [this, id](bool isSupported) {
             if (!isSupported) {
-                removeDisplay(id);
+                removeDisplay(id, true);
             }
         });
 
@@ -203,27 +234,42 @@ void DDCutilPrivateSingleton::detect()
             connect(display.get(), &DDCutilDisplay::retryInitFinished, this, [this, id](bool success) {
                 auto displayNode = m_pendingDisplays.extract(id);
                 if (success) {
-                    m_displays.insert(std::move(displayNode));
-                    m_fallbackRedetectDelay = s_initialFallbackRedetectDelay;
-                    Q_EMIT displaysChanged();
+                    if (!displayNode.empty()) {
+                        m_displays.insert_or_assign(id, std::move(displayNode.mapped()));
+                        if (m_pendingDisplays.empty() && !m_sawUnreadyDisplay) {
+                            m_needsFallbackRedetect = false;
+                            m_fallbackRedetectDelay = s_initialFallbackRedetectDelay;
+                            m_fallbackRedetectTimer.stop();
+                        }
+                        Q_EMIT displaysChanged();
+                    }
                 } else {
+                    m_needsFallbackRedetect = true;
                     scheduleFallbackRedetect();
                 }
             });
-            m_pendingDisplays.emplace(id, std::move(display));
+            m_pendingDisplays.insert_or_assign(id, std::move(display));
             continue;
         }
         qCDebug(POWERDEVIL) << "[DDCutilDetector]: Display supports Brightness, adding handle to list";
 
         m_pendingDisplays.erase(id);
-        m_displays.emplace(id, std::move(display));
+        m_displays.insert_or_assign(id, std::move(display));
     }
 
-    if (!m_displays.empty()) {
+    if (m_sawUnreadyDisplay || (!m_displayWatchActive && m_displays.empty() && m_pendingDisplays.empty())) {
+        m_needsFallbackRedetect = true;
+    } else if (m_pendingDisplays.empty() && (!m_displays.empty() || m_displayWatchActive)) {
+        m_needsFallbackRedetect = false;
+    }
+
+    if (m_needsFallbackRedetect) {
+        if (m_pendingDisplays.empty()) {
+            scheduleFallbackRedetect();
+        }
+    } else {
         m_fallbackRedetectDelay = s_initialFallbackRedetectDelay;
         m_fallbackRedetectTimer.stop();
-    } else if (m_pendingDisplays.empty()) {
-        scheduleFallbackRedetect();
     }
 }
 
@@ -235,23 +281,27 @@ const std::map<QString, std::unique_ptr<DDCutilDisplay>> &DDCutilPrivateSingleto
 void DDCutilPrivateSingleton::redetect()
 {
 #if DDCUTIL_VERSION >= QT_VERSION_CHECK(2, 1, 0)
-    if (!m_performedDetection) {
+    if (!m_performedDetection || m_noDdcutil) {
         return;
     }
     qCDebug(POWERDEVIL) << "[DDCutilDetector]: Screen configuration changed. Redetecting displays";
 
-    std::map<QString, std::unique_ptr<DDCutilDisplay>> invalidDisplays; // delete at end of function
-    std::swap(m_displays, invalidDisplays); // clear m_displays, detect() will repopulate it
+    const bool hadDisplays = !m_displays.empty();
+    // Destroy existing displays (joining their worker threads) before ddca_redetect_displays()
+    // invalidates libddcutil's display references.
+    m_displays.clear();
+    m_pendingDisplays.clear();
 
     if (ddca_redetect_displays() == DDCRC_OK) {
         m_performedDetection = false;
         detect();
     } else {
         qCCritical(POWERDEVIL) << "[DDCutilDetector]: Redetection failed";
+        m_needsFallbackRedetect = true;
         scheduleFallbackRedetect();
     }
 
-    if (!m_displays.empty() || !invalidDisplays.empty()) {
+    if (!m_displays.empty() || hadDisplays) {
         Q_EMIT displaysChanged();
     }
 #endif
@@ -260,7 +310,8 @@ void DDCutilPrivateSingleton::redetect()
 void DDCutilPrivateSingleton::scheduleFallbackRedetect()
 {
 #if DDCUTIL_VERSION >= QT_VERSION_CHECK(2, 1, 0)
-    if (m_displayWatchActive || m_noDdcutil || m_fallbackRedetectTimer.isActive()) {
+    const bool needsRecovery = m_needsFallbackRedetect || (!m_displayWatchActive && m_displays.empty());
+    if (!needsRecovery || m_noDdcutil || m_fallbackRedetectTimer.isActive()) {
         return;
     }
 
@@ -268,6 +319,30 @@ void DDCutilPrivateSingleton::scheduleFallbackRedetect()
     m_fallbackRedetectTimer.start(m_fallbackRedetectDelay);
     m_fallbackRedetectDelay = std::min(m_fallbackRedetectDelay * 2, s_maxFallbackRedetectDelay);
 #endif
+}
+
+void DDCutilPrivateSingleton::onWakeupOrConfigChanged()
+{
+    if (!m_performedDetection || m_noDdcutil) {
+        return;
+    }
+
+    for (const auto &[id, display] : m_displays) {
+        display->retryDeferredWrite();
+    }
+
+    const bool needsRecovery = m_needsFallbackRedetect || (!m_displayWatchActive && m_displays.empty());
+    if (!needsRecovery || !m_pendingDisplays.empty()) {
+        return;
+    }
+
+    if (m_fallbackRedetectTimer.isActive() && std::chrono::milliseconds(m_fallbackRedetectTimer.remainingTime()) <= s_wakeRedetectDelay) {
+        return;
+    }
+
+    qCDebug(POWERDEVIL) << "[DDCutilDetector]: Wakeup or display config change detected; scheduling DDC redetection in" << s_wakeRedetectDelay.count() << "ms";
+    m_fallbackRedetectDelay = s_initialFallbackRedetectDelay;
+    m_fallbackRedetectTimer.start(s_wakeRedetectDelay);
 }
 
 #if DDCUTIL_VERSION >= QT_VERSION_CHECK(2, 1, 0)
@@ -281,17 +356,23 @@ void DDCutilPrivateSingleton::displayStatusChanged(DDCA_Display_Status_Event &ev
         Q_EMIT displayRemoved(DDCutilDisplay::generatePathId(event.io_path));
     } else if (event.event_type == DDCA_EVENT_DPMS_ASLEEP) {
         qCDebug(POWERDEVIL) << "[DDCutilDetector]: DDCA_EVENT_DPMS_ASLEEP signal arrived";
-        Q_EMIT displayRemoved(DDCutilDisplay::generatePathId(event.io_path));
+        Q_EMIT displaySlept(DDCutilDisplay::generatePathId(event.io_path));
     } else if (event.event_type == DDCA_EVENT_DPMS_AWAKE) {
         qCDebug(POWERDEVIL) << "[DDCutilDetector]: DDCA_EVENT_DPMS_AWAKE signal arrived";
+        Q_EMIT displayAdded();
+    } else if (event.event_type == DDCA_EVENT_DDC_ENABLED) {
+        qCDebug(POWERDEVIL) << "[DDCutilDetector]: DDCA_EVENT_DDC_ENABLED signal arrived";
         Q_EMIT displayAdded();
     }
 }
 #endif
 
-void DDCutilPrivateSingleton::removeDisplay(const QString &id)
+void DDCutilPrivateSingleton::removeDisplay(const QString &id, bool scheduleRecovery)
 {
     m_pendingDisplays.erase(id); // cancel any scheduled initialization retries
+    if (scheduleRecovery) {
+        m_needsFallbackRedetect = true;
+    }
 
     if (auto deletedAfterEmit = m_displays.extract(id); !deletedAfterEmit.empty()) {
         qCDebug(POWERDEVIL) << "[DDCutilDetector]: Removing display" << id;
@@ -299,6 +380,9 @@ void DDCutilPrivateSingleton::removeDisplay(const QString &id)
         scheduleFallbackRedetect();
     } else {
         qCDebug(POWERDEVIL) << "[DDCutilDetector]: Failed to remove display" << id;
+        if (scheduleRecovery) {
+            scheduleFallbackRedetect();
+        }
     }
 }
 #endif

@@ -7,6 +7,7 @@
 #include "displaybrightness.h"
 #include <powerdevil_debug.h>
 
+#include <algorithm>
 #include <limits>
 
 static constexpr uint32_t s_version = 3;
@@ -41,18 +42,18 @@ ExternalBrightnessControl::ExternalBrightnessControl(ExternalBrightnessControlle
     if (auto data = display->edidData()) {
         set_edid(QString::fromStdString(data->toBase64().toStdString()));
     }
-    set_max_brightness(display->maxBrightness());
+    set_max_brightness(static_cast<uint32_t>(std::max(0, display->maxBrightness())));
     if (version() >= 2) {
-        set_observed_brightness(m_display->brightness());
+        set_observed_brightness(static_cast<uint32_t>(std::max(0, m_display->brightness())));
     }
     if (version() >= 3) {
         set_uses_ddc_ci(m_display->usesDdcCi() ? 1 : 0);
     }
     commit();
     connect(display, &DisplayBrightness::externalBrightnessChangeObserved, this, [this]() {
-        set_max_brightness(m_display->maxBrightness());
+        set_max_brightness(static_cast<uint32_t>(std::max(0, m_display->maxBrightness())));
         if (version() >= 2) {
-            set_observed_brightness(m_display->brightness());
+            set_observed_brightness(static_cast<uint32_t>(std::max(0, m_display->brightness())));
         }
         commit();
     });

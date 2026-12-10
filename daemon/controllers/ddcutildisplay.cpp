@@ -55,9 +55,11 @@ int positiveEnvironmentValue(const char *globalName, const QByteArray &edid)
 {
     bool ok = false;
     const QByteArray perDisplayName = perDisplayEnvironmentName(globalName, edid);
-    const int perDisplayValue = qEnvironmentVariableIntValue(perDisplayName.constData(), &ok);
-    if (ok && perDisplayValue > 0) {
-        return perDisplayValue;
+    if (!perDisplayName.isEmpty()) {
+        const int perDisplayValue = qEnvironmentVariableIntValue(perDisplayName.constData(), &ok);
+        if (ok && perDisplayValue > 0) {
+            return perDisplayValue;
+        }
     }
 
     const int globalValue = qEnvironmentVariableIntValue(globalName, &ok);
@@ -73,8 +75,10 @@ int nonNegativeEnvironmentValue(const char *globalName, const QByteArray &edid)
     };
 
     const QByteArray perDisplayName = perDisplayEnvironmentName(globalName, edid);
-    if (const int perDisplayValue = valueForName(perDisplayName.constData()); perDisplayValue >= 0) {
-        return perDisplayValue;
+    if (!perDisplayName.isEmpty()) {
+        if (const int perDisplayValue = valueForName(perDisplayName.constData()); perDisplayValue >= 0) {
+            return perDisplayValue;
+        }
     }
     return valueForName(globalName);
 }
@@ -88,37 +92,97 @@ double positiveEnvironmentDouble(const char *globalName, const QByteArray &edid)
     };
 
     const QByteArray perDisplayName = perDisplayEnvironmentName(globalName, edid);
-    if (const double perDisplayValue = valueForName(perDisplayName.constData()); perDisplayValue > 0.0) {
-        return perDisplayValue;
+    if (!perDisplayName.isEmpty()) {
+        if (const double perDisplayValue = valueForName(perDisplayName.constData()); perDisplayValue > 0.0) {
+            return perDisplayValue;
+        }
     }
     return valueForName(globalName);
 }
 
-int mappedBrightness(int value, int monitorMaxBrightness, const QByteArray &edid)
+struct BrightnessRangeConfig {
+    int targetMax = 0;
+    int inputMax = 0;
+    int wrapMin = 0;
+    int wrapMax = 0;
+    double wrapGamma = 1.0;
+    bool useWrap = false;
+};
+
+BrightnessRangeConfig brightnessRangeConfig(int monitorMaxBrightness, const QByteArray &edid)
 {
     const int outputMax = std::min(monitorMaxBrightness, positiveEnvironmentValue(s_outputMaxEnv, edid));
     const int targetMax = outputMax > 0 ? outputMax : monitorMaxBrightness;
     const int inputMax = positiveEnvironmentValue(s_inputMaxEnv, edid);
     const int wrapMin = positiveEnvironmentValue(s_wrapMinEnv, edid);
     const int wrapMax = positiveEnvironmentValue(s_wrapMaxEnv, edid);
-
+    const double configuredGamma = positiveEnvironmentDouble(s_wrapGammaEnv, edid);
+    const double wrapGamma = configuredGamma > 0.0 ? configuredGamma : 1.0;
     // Some non-conforming monitors have a second, dimmer brightness segment
     // immediately after their configured normal maximum. Keep the whole
     // sequence within the VCP maximum, but make the segment join explicit:
     // wrapMin..wrapMax, then 0..targetMax. This is per-display and opt-in.
-    if (inputMax > 0 && wrapMin > targetMax && wrapMax >= wrapMin && wrapMax <= monitorMaxBrightness) {
-        const int wrapCount = wrapMax - wrapMin + 1;
-        const int fullCount = wrapCount + targetMax + 1;
-        const double gamma = positiveEnvironmentDouble(s_wrapGammaEnv, edid);
-        const double normalizedValue = std::clamp(value, 0, inputMax) / static_cast<double>(inputMax);
-        const int sequenceIndex = std::clamp(qRound(std::pow(normalizedValue, gamma > 0.0 ? gamma : 1.0) * (fullCount - 1)), 0, fullCount - 1);
-        return sequenceIndex < wrapCount ? wrapMin + sequenceIndex : sequenceIndex - wrapCount;
+    const bool useWrap = inputMax > 0 && wrapMin > targetMax && wrapMax >= wrapMin && wrapMax <= monitorMaxBrightness;
+    return {
+        .targetMax = targetMax,
+        .inputMax = inputMax,
+        .wrapMin = wrapMin,
+        .wrapMax = wrapMax,
+        .wrapGamma = wrapGamma,
+        .useWrap = useWrap,
+    };
+}
+
+int effectiveMaxBrightness(int monitorMaxBrightness, const QByteArray &edid)
+{
+    const BrightnessRangeConfig cfg = brightnessRangeConfig(monitorMaxBrightness, edid);
+    return cfg.inputMax > 0 ? cfg.inputMax : cfg.targetMax;
+}
+
+int mappedBrightness(int value, int monitorMaxBrightness, const QByteArray &edid)
+{
+    const BrightnessRangeConfig cfg = brightnessRangeConfig(monitorMaxBrightness, edid);
+
+    if (cfg.useWrap) {
+        const int wrapCount = cfg.wrapMax - cfg.wrapMin + 1;
+        const int fullCount = wrapCount + cfg.targetMax + 1;
+        const double normalizedValue = std::clamp(value, 0, cfg.inputMax) / static_cast<double>(cfg.inputMax);
+        const int sequenceIndex = std::clamp(qRound(std::pow(normalizedValue, cfg.wrapGamma) * (fullCount - 1)), 0, fullCount - 1);
+        return sequenceIndex < wrapCount ? cfg.wrapMin + sequenceIndex : sequenceIndex - wrapCount;
     }
 
-    if (inputMax > 0) {
-        return std::clamp(qRound(std::clamp(value, 0, inputMax) * (targetMax / static_cast<double>(inputMax))), 0, targetMax);
+    if (cfg.inputMax > 0) {
+        return std::clamp(qRound(std::clamp(value, 0, cfg.inputMax) * (cfg.targetMax / static_cast<double>(cfg.inputMax))), 0, cfg.targetMax);
     }
-    return std::clamp(value, 0, targetMax);
+    return std::clamp(value, 0, cfg.targetMax);
+}
+
+int unmappedBrightness(int rawValue, int monitorMaxBrightness, const QByteArray &edid)
+{
+    const BrightnessRangeConfig cfg = brightnessRangeConfig(monitorMaxBrightness, edid);
+    const int clampedRaw = std::clamp(rawValue, 0, monitorMaxBrightness);
+
+    if (cfg.useWrap) {
+        const int wrapCount = cfg.wrapMax - cfg.wrapMin + 1;
+        const int fullCount = wrapCount + cfg.targetMax + 1;
+        int sequenceIndex = fullCount - 1;
+        if (clampedRaw >= cfg.wrapMin && clampedRaw <= cfg.wrapMax) {
+            sequenceIndex = clampedRaw - cfg.wrapMin;
+        } else if (clampedRaw <= cfg.targetMax) {
+            sequenceIndex = wrapCount + clampedRaw;
+        }
+        const double ratio = fullCount > 1 ? sequenceIndex / static_cast<double>(fullCount - 1) : 1.0;
+        const double normalizedValue = std::pow(ratio, 1.0 / cfg.wrapGamma);
+        return std::clamp(qRound(normalizedValue * cfg.inputMax), 0, cfg.inputMax);
+    }
+
+    if (cfg.inputMax > 0) {
+        if (cfg.targetMax <= 0) {
+            return 0;
+        }
+        return std::clamp(qRound(std::clamp(clampedRaw, 0, cfg.targetMax) * (cfg.inputMax / static_cast<double>(cfg.targetMax))), 0, cfg.inputMax);
+    }
+    return std::clamp(clampedRaw, 0, cfg.targetMax);
 }
 
 #ifdef WITH_DDCUTIL
@@ -133,6 +197,7 @@ DDCutilDisplay::DDCutilDisplay(DDCA_Display_Ref displayRef, QMutex *openDisplayM
     , m_brightness(-1)
     , m_maxBrightness(-1)
     , m_supportsBrightness(false)
+    , m_deferredWhileAsleep(false)
 {
     Q_ASSERT(m_displayRef != nullptr);
 
@@ -143,8 +208,10 @@ DDCutilDisplay::DDCutilDisplay(DDCA_Display_Ref displayRef, QMutex *openDisplayM
     // Part 1: display info
 
     DDCA_Display_Info *displayInfo = nullptr;
-    if (status = ddca_get_display_info(m_displayRef, &displayInfo); status != DDCRC_OK) {
+    if (status = ddca_get_display_info(m_displayRef, &displayInfo); status != DDCRC_OK || !displayInfo) {
         qCWarning(POWERDEVIL) << "[DDCutilDisplay]: ddca_get_display_info" << status;
+        m_brightnessWorker->deleteLater();
+        m_brightnessWorker = nullptr;
         return;
     }
     m_label = QString::fromLocal8Bit(displayInfo->model_name);
@@ -221,9 +288,16 @@ void DDCutilDisplay::init()
         if (status = ddca_get_non_table_vcp_value(displayHandle, BRIGHTNESS_VCP_FEATURE_CODE, &value); status != DDCRC_OK) {
             qCWarning(POWERDEVIL) << "[DDCutilDisplay]: ddca_get_non_table_vcp_value" << status;
         } else {
-            m_brightness = value.sh << 8 | value.sl;
-            m_maxBrightness = value.mh << 8 | value.ml;
-            m_supportsBrightness = true;
+            const int rawBrightness = value.sh << 8 | value.sl;
+            const int hardwareMaxBrightness = value.mh << 8 | value.ml;
+            if (hardwareMaxBrightness <= 0) {
+                qCWarning(POWERDEVIL) << "[DDCutilDisplay]:" << m_label << "reported invalid VCP max brightness:" << hardwareMaxBrightness;
+            } else {
+                // Report brightness and max in the same input scale that setBrightness() accepts.
+                m_maxBrightness = effectiveMaxBrightness(hardwareMaxBrightness, m_edidData);
+                m_brightness = unmappedBrightness(rawBrightness, hardwareMaxBrightness, m_edidData);
+                m_supportsBrightness = true;
+            }
         }
 
         if (status = ddca_close_display(displayHandle); status != DDCRC_OK) {
@@ -252,8 +326,13 @@ QString DDCutilDisplay::generatePathId(const DDCA_IO_Path &displayPath)
 DDCutilDisplay::~DDCutilDisplay()
 {
 #ifdef WITH_DDCUTIL
-    m_brightnessWorkerThread.quit();
-    m_brightnessWorkerThread.wait();
+    if (m_brightnessWorkerThread.isRunning()) {
+        m_brightnessWorkerThread.quit();
+        m_brightnessWorkerThread.wait();
+    } else if (m_brightnessWorker) {
+        m_brightnessWorker->deleteLater();
+        m_brightnessWorker = nullptr;
+    }
 #endif
 }
 
@@ -290,7 +369,22 @@ void DDCutilDisplay::scheduleRetryInit()
         return;
     }
     m_timer->start(s_backoffRetryIntervals[m_retryCounter]);
+    ++m_retryCounter;
     qCWarning(POWERDEVIL) << "[DDCutilDisplay]:" << m_label << "scheduling first init retry in" << m_timer->interval() << "ms";
+#endif
+}
+
+void DDCutilDisplay::retryDeferredWrite()
+{
+#ifdef WITH_DDCUTIL
+    if (!m_supportsBrightness || !m_deferredWhileAsleep) {
+        return;
+    }
+    m_deferredWhileAsleep = false;
+    m_pendingBrightness.reset();
+    m_retryCounter = 0;
+    const int configuredDelay = nonNegativeEnvironmentValue(s_setDelayEnv, m_edidData);
+    m_timer->start(configuredDelay >= 0 ? std::chrono::milliseconds(configuredDelay) : s_initialWriteDelay);
 #endif
 }
 
@@ -305,7 +399,8 @@ void DDCutilDisplay::setBrightness(int value)
         // Keep the original request until the worker reads the monitor's
         // current maximum and maps it exactly once immediately before writing.
         // Mapping here as well would apply a configured scale twice.
-        m_brightness = std::max(value, 0);
+        m_brightness = m_maxBrightness > 0 ? std::clamp(value, 0, m_maxBrightness) : std::max(value, 0);
+        m_deferredWhileAsleep = false;
         m_pendingBrightness.reset();
         m_retryCounter = 0;
         // Use Plasma's default coalescing delay unless overridden for this display.
@@ -327,7 +422,7 @@ void DDCutilDisplay::onSetBrightnessTimeout()
     Q_EMIT ddcBrightnessChangeRequested(m_pendingBrightness.value(), this);
 }
 
-void DDCutilDisplay::ddcBrightnessChangeFinished(bool success)
+void DDCutilDisplay::ddcBrightnessChangeFinished(bool success, bool isAsleep)
 {
     if (!success) {
         if (m_retryCounter < s_backoffRetryIntervals.size()) {
@@ -335,6 +430,13 @@ void DDCutilDisplay::ddcBrightnessChangeFinished(bool success)
             ++m_retryCounter;
             qCWarning(POWERDEVIL) << "[DDCutilDisplay]:" << m_label << "retrying to set DDC/CI brightness in" << m_timer->interval()
                                   << "milliseconds - attempt no." << m_retryCounter;
+            return;
+        }
+        if (isAsleep) {
+            qCDebug(POWERDEVIL) << "[DDCutilDisplay]:" << m_label << "is in DPMS sleep; keeping display and deferring DDC/CI write";
+            m_pendingBrightness.reset();
+            m_retryCounter = 0;
+            m_deferredWhileAsleep = true;
             return;
         }
         qCWarning(POWERDEVIL) << "[DDCutilDisplay]:" << m_label << "failed to set DDC/CI brightness";
@@ -347,6 +449,7 @@ void DDCutilDisplay::ddcBrightnessChangeFinished(bool success)
     if (m_retryCounter > 0) { // only yell if we also logged the "retrying" message
         qCWarning(POWERDEVIL) << "[DDCutilDisplay]:" << m_label << "succeeded to set DDC/CI brightness";
     }
+    m_deferredWhileAsleep = false;
     m_retryCounter = 0;
     m_timer->start(s_debounceInterval);
 }
@@ -371,32 +474,44 @@ void BrightnessWorker::ddcSetBrightness(int value, DDCutilDisplay *display)
             } else {
                 const int currentBrightness = vcpValue.sh << 8 | vcpValue.sl;
                 const int hardwareMaxBrightness = vcpValue.mh << 8 | vcpValue.ml;
-                // Only write after verifying the current VCP range.
-                const int boundedValue = mappedBrightness(value, hardwareMaxBrightness, display->m_edidData);
-                if (value != boundedValue) {
-                    qCWarning(POWERDEVIL) << "DDC/CI brightness request for" << display->m_label << value << "mapped to" << boundedValue << "/"
-                                          << hardwareMaxBrightness;
-                }
-
-                if (boundedValue == currentBrightness) {
-                    qCDebug(POWERDEVIL) << "[DDCutilDisplay]:" << display->m_label << "hardware brightness already at" << boundedValue;
+                if (hardwareMaxBrightness <= 0) {
+                    qCWarning(POWERDEVIL) << "[DDCutilDisplay]:" << display->m_label << "reported invalid VCP max brightness:" << hardwareMaxBrightness;
+                    status = DDCRC_BAD_DATA;
                 } else {
-                    const uint8_t sh = boundedValue >> 8 & 0xff;
-                    const uint8_t sl = boundedValue & 0xff;
-                    if (status = ddca_set_non_table_vcp_value(displayHandle, BRIGHTNESS_VCP_FEATURE_CODE, sh, sl); status != DDCRC_OK) {
-                        qCWarning(POWERDEVIL) << "[DDCutilDisplay]: ddca_set_non_table_vcp_value" << status;
+                    // Only write after verifying the current VCP range.
+                    const int boundedValue = mappedBrightness(value, hardwareMaxBrightness, display->m_edidData);
+                    if (value != boundedValue) {
+                        qCWarning(POWERDEVIL) << "DDC/CI brightness request for" << display->m_label << value << "mapped to" << boundedValue << "/"
+                                              << hardwareMaxBrightness;
+                    }
+
+                    if (boundedValue == currentBrightness) {
+                        qCDebug(POWERDEVIL) << "[DDCutilDisplay]:" << display->m_label << "hardware brightness already at" << boundedValue;
+                    } else {
+                        const uint8_t sh = boundedValue >> 8 & 0xff;
+                        const uint8_t sl = boundedValue & 0xff;
+                        if (status = ddca_set_non_table_vcp_value(displayHandle, BRIGHTNESS_VCP_FEATURE_CODE, sh, sl); status != DDCRC_OK) {
+                            qCWarning(POWERDEVIL) << "[DDCutilDisplay]: ddca_set_non_table_vcp_value" << status;
+                        }
                     }
                 }
             }
 
             if (DDCA_Status closeStatus = ddca_close_display(displayHandle); closeStatus != DDCRC_OK) {
                 qCWarning(POWERDEVIL) << "[DDCutilDisplay]: ddca_close_display" << closeStatus;
-                status = closeStatus;
+                if (status == DDCRC_OK) {
+                    status = closeStatus;
+                }
             }
         }
     }
 
-    Q_EMIT ddcBrightnessChangeApplied(status == DDCRC_OK);
+#ifdef DDCRC_DPMS_ASLEEP
+    const bool isAsleep = (status == DDCRC_DPMS_ASLEEP);
+#else
+    const bool isAsleep = false;
+#endif
+    Q_EMIT ddcBrightnessChangeApplied(status == DDCRC_OK, isAsleep);
 #endif
 }
 
