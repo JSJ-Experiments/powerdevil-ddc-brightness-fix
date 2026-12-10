@@ -3,7 +3,7 @@
 
 pkgname=powerdevil
 pkgver=6.8.2
-pkgrel=1.1
+pkgrel=1.2
 pkgdesc='Manages the power consumption settings of a Plasma Shell (DDC brightness range guard)'
 arch=(x86_64)
 url='https://github.com/JSJ-Experiments/powerdevil-ddc-brightness-fix'
@@ -17,7 +17,7 @@ optdepends=('kinfocenter: for the Energy Information KCM'
             'power-profiles-daemon: power profiles support'
             'tlp: alternative power profiles support')
 groups=(plasma)
-_commit=3a16322c424b4c58599b414fe66e7d077c19e6f6
+_commit=c800caece67cc196ac0cad8e63e5ab22e935f14d
 source=("$pkgname::git+$url.git#commit=$_commit")
 sha256sums=('SKIP')
 
